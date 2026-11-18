@@ -2,6 +2,8 @@ package com.friday.ui;
 
 import com.friday.assistant.AssistantState;
 import com.friday.assistant.AssistantStateController;
+import com.friday.command.CommandCoordinator;
+import com.friday.command.CommandEngine;
 import com.friday.ui.actions.GreetingAndActionsPanel;
 import com.friday.ui.dock.BottomDock;
 import com.friday.ui.header.HeaderArea;
@@ -34,6 +36,7 @@ public final class MainWindow extends BorderPane {
 
     /** Shared controller — owns the state machine and audio services. */
     private final AssistantStateController stateController;
+    private final CommandCoordinator commandCoordinator;
 
     /** Hold a reference so we can call shutdown(). */
     private final HologramAssistantView hologramView;
@@ -44,6 +47,7 @@ public final class MainWindow extends BorderPane {
 
         // ── Create the shared controller first ──────────────────────────────
         stateController = new AssistantStateController();
+        commandCoordinator = new CommandCoordinator(stateController, new CommandEngine());
 
         // ── 1. Top Section: Title Bar + HUD Header ───────────────────────────
         VBox topContainer = new VBox();
@@ -77,6 +81,14 @@ public final class MainWindow extends BorderPane {
         if (systemStatusPanel != null) {
             systemStatusPanel.shutdown();
         }
+        if (commandCoordinator != null) {
+            commandCoordinator.shutdown();
+        }
+    }
+
+    /** Returns the active command coordinator for the HUD. */
+    public CommandCoordinator getCommandCoordinator() {
+        return commandCoordinator;
     }
 
     // ── Private layout builders ───────────────────────────────────────────────
