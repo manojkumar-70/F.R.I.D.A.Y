@@ -2,6 +2,8 @@ package com.friday.assistant;
 
 import com.friday.audio.MicrophoneAudioService;
 import com.friday.audio.SpeechAudioService;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Focused automated verification for AssistantStateController.
@@ -83,23 +85,19 @@ public class AssistantStateControllerTest {
 
     // ── 1. Initial State ───────────────────────────────────────────────────────
 
+    @Test
     public void testInitialState() {
         AssistantStateController controller = new AssistantStateController(
                 new TestMicrophoneService(), new TestSpeechService());
 
-        if (controller.getState() != AssistantState.IDLE) {
-            throw new AssertionError("Expected initial state to be IDLE but was: " + controller.getState());
-        }
-        if (controller.getLastErrorMessage() != null) {
-            throw new AssertionError("Expected initial error message to be null");
-        }
-        if (controller.isShutdown()) {
-            throw new AssertionError("Controller should not be shutdown initially");
-        }
+        assertEquals(AssistantState.IDLE, controller.getState());
+        assertNull(controller.getLastErrorMessage());
+        assertFalse(controller.isShutdown());
     }
 
     // ── 2. Permitted Transitions ───────────────────────────────────────────────
 
+    @Test
     public void testPermittedTransitions() {
         TestMicrophoneService mic = new TestMicrophoneService();
         TestSpeechService speech = new TestSpeechService();
@@ -140,6 +138,7 @@ public class AssistantStateControllerTest {
 
     // ── 3. Forbidden Transitions Matrix ────────────────────────────────────────
 
+    @Test
     public void testForbiddenTransitionsMatrix() {
         AssistantStateController controller = new AssistantStateController(
                 new TestMicrophoneService(), new TestSpeechService());
@@ -172,6 +171,7 @@ public class AssistantStateControllerTest {
 
     // ── 4. State Preservation on Rejected Transitions ─────────────────────────
 
+    @Test
     public void testStatePreservationOnRejectedTransitions() {
         AssistantStateController controller = new AssistantStateController(
                 new TestMicrophoneService(), new TestSpeechService());
@@ -186,6 +186,7 @@ public class AssistantStateControllerTest {
 
     // ── 5. Amplitude Clamping ──────────────────────────────────────────────────
 
+    @Test
     public void testAmplitudeClamping() {
         TestMicrophoneService mic = new TestMicrophoneService();
         AssistantStateController controller = new AssistantStateController(mic, new TestSpeechService());
@@ -207,6 +208,7 @@ public class AssistantStateControllerTest {
 
     // ── 6. Correct Amplitude Behavior Across States ────────────────────────────
 
+    @Test
     public void testAmplitudeBehaviorAcrossStates() {
         TestMicrophoneService mic = new TestMicrophoneService();
         TestSpeechService speech = new TestSpeechService();
@@ -241,6 +243,7 @@ public class AssistantStateControllerTest {
 
     // ── 7. Microphone Startup on Entering LISTENING ───────────────────────────
 
+    @Test
     public void testMicrophoneStartupOnEnteringListening() {
         TestMicrophoneService mic = new TestMicrophoneService();
         AssistantStateController controller = new AssistantStateController(mic, new TestSpeechService());
@@ -256,6 +259,7 @@ public class AssistantStateControllerTest {
 
     // ── 8. Microphone Shutdown on Leaving LISTENING ────────────────────────────
 
+    @Test
     public void testMicrophoneShutdownOnLeavingListening() {
         TestMicrophoneService mic = new TestMicrophoneService();
         AssistantStateController controller = new AssistantStateController(mic, new TestSpeechService());
@@ -270,6 +274,7 @@ public class AssistantStateControllerTest {
 
     // ── 9. Microphone Startup Failure and State Recovery ───────────────────────
 
+    @Test
     public void testMicrophoneStartupFailureAndStateRecovery() {
         TestMicrophoneService mic = new TestMicrophoneService();
         mic.failOnStart = true;
@@ -280,12 +285,14 @@ public class AssistantStateControllerTest {
         assertFalse(result, "Transition should report failure when mic fails");
         assertEquals(AssistantState.ERROR, controller.getState(),
                 "Controller must enter ERROR state and never falsely report LISTENING");
-        assertTrue(controller.getLastErrorMessage() != null && !controller.getLastErrorMessage().isBlank(),
+        assertNotNull(controller.getLastErrorMessage(), "Error message should not be null");
+        assertFalse(controller.getLastErrorMessage().isBlank(),
                 "Error message should explain microphone startup failure");
     }
 
     // ── 10. Idempotent Shutdown ────────────────────────────────────────────────
 
+    @Test
     public void testIdempotentShutdown() {
         TestMicrophoneService mic = new TestMicrophoneService();
         AssistantStateController controller = new AssistantStateController(mic, new TestSpeechService());
@@ -304,6 +311,7 @@ public class AssistantStateControllerTest {
 
     // ── 11. State Changes After Shutdown ───────────────────────────────────────
 
+    @Test
     public void testStateChangesAfterShutdown() {
         AssistantStateController controller = new AssistantStateController(
                 new TestMicrophoneService(), new TestSpeechService());
@@ -317,6 +325,7 @@ public class AssistantStateControllerTest {
 
     // ── 12. Error Recovery Behavior ───────────────────────────────────────────
 
+    @Test
     public void testErrorRecoveryBehavior() {
         AssistantStateController controller = new AssistantStateController(
                 new TestMicrophoneService(), new TestSpeechService());
@@ -327,11 +336,12 @@ public class AssistantStateControllerTest {
         boolean recovered = controller.resetError();
         assertTrue(recovered, "resetError should successfully return to IDLE");
         assertEquals(AssistantState.IDLE, controller.getState());
-        assertEquals(null, controller.getLastErrorMessage(), "Error message should be cleared after reset");
+        assertNull(controller.getLastErrorMessage(), "Error message should be cleared after reset");
     }
 
     // ── 13. Repeated Transitions Without Duplicate Sessions ───────────────────
 
+    @Test
     public void testRepeatedTransitionsWithoutDuplicateSessions() {
         TestMicrophoneService mic = new TestMicrophoneService();
         AssistantStateController controller = new AssistantStateController(mic, new TestSpeechService());
@@ -347,6 +357,7 @@ public class AssistantStateControllerTest {
 
     // ── 14. Task Execution Progress Behavior ──────────────────────────────────
 
+    @Test
     public void testTaskExecutionProgressBehavior() {
         AssistantStateController controller = new AssistantStateController(
                 new TestMicrophoneService(), new TestSpeechService());
@@ -366,6 +377,7 @@ public class AssistantStateControllerTest {
 
     // ── 15. Read-Only State Property Verification ─────────────────────────────
 
+    @Test
     public void testReadOnlyStateProperty() {
         AssistantStateController controller = new AssistantStateController(
                 new TestMicrophoneService(), new TestSpeechService());
@@ -373,13 +385,13 @@ public class AssistantStateControllerTest {
         javafx.beans.property.ReadOnlyObjectProperty<AssistantState> prop = controller.stateProperty();
         assertEquals(AssistantState.IDLE, prop.get());
 
-        if (prop instanceof javafx.beans.property.Property) {
-            throw new AssertionError("stateProperty() must be read-only and not expose writable Property interface");
-        }
+        assertFalse(prop instanceof javafx.beans.property.Property,
+                "stateProperty() must be read-only and not expose writable Property interface");
     }
 
     // ── 16. Task Progress Special Values (NaN, Infinities) ────────────────────
 
+    @Test
     public void testTaskProgressSpecialValues() {
         AssistantStateController controller = new AssistantStateController(
                 new TestMicrophoneService(), new TestSpeechService());
@@ -396,6 +408,7 @@ public class AssistantStateControllerTest {
 
     // ── 17. Null Target State Rejection ───────────────────────────────────────
 
+    @Test
     public void testNullTargetStateRejection() {
         AssistantStateController controller = new AssistantStateController(
                 new TestMicrophoneService(), new TestSpeechService());
@@ -408,6 +421,7 @@ public class AssistantStateControllerTest {
 
     // ── 18. Rapid State Transitions Consistency ───────────────────────────────
 
+    @Test
     public void testRapidStateTransitionsConsistency() {
         TestMicrophoneService mic = new TestMicrophoneService();
         AssistantStateController controller = new AssistantStateController(mic, new TestSpeechService());
@@ -428,6 +442,7 @@ public class AssistantStateControllerTest {
 
     // ── 19. Microphone RMS PCM Calculation ────────────────────────────────────
 
+    @Test
     public void testMicrophoneRmsPcmCalculation() {
         assertEquals(0.0, com.friday.audio.MicrophoneService.computeRmsNormalized(null, 0), 0.001);
         assertEquals(0.0, com.friday.audio.MicrophoneService.computeRmsNormalized(new byte[0], 0), 0.001);
@@ -444,43 +459,5 @@ public class AssistantStateControllerTest {
         }
         double rms = com.friday.audio.MicrophoneService.computeRmsNormalized(fullScale, fullScale.length);
         assertTrue(rms > 0.99 && rms <= 1.0, "RMS for full scale square wave should be ~1.0 but was: " + rms);
-    }
-
-    // ── Assert helpers ─────────────────────────────────────────────────────────
-
-    private static void assertTrue(boolean condition) {
-        assertTrue(condition, "Assertion failed");
-    }
-
-    private static void assertTrue(boolean condition, String message) {
-        if (!condition) throw new AssertionError(message);
-    }
-
-    private static void assertFalse(boolean condition) {
-        assertFalse(condition, "Assertion failed: expected false but was true");
-    }
-
-    private static void assertFalse(boolean condition, String message) {
-        if (condition) throw new AssertionError(message);
-    }
-
-    private static void assertEquals(Object expected, Object actual) {
-        if (expected == null && actual == null) return;
-        if (expected == null || !expected.equals(actual)) {
-            throw new AssertionError("Expected: " + expected + " but was: " + actual);
-        }
-    }
-
-    private static void assertEquals(Object expected, Object actual, String message) {
-        if (expected == null && actual == null) return;
-        if (expected == null || !expected.equals(actual)) {
-            throw new AssertionError(message + " - Expected: " + expected + " but was: " + actual);
-        }
-    }
-
-    private static void assertEquals(double expected, double actual, double delta) {
-        if (Math.abs(expected - actual) > delta) {
-            throw new AssertionError("Expected: " + expected + " within " + delta + " but was: " + actual);
-        }
     }
 }

@@ -14,9 +14,10 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Deterministic automated verification suite for CommandEngine, CommandContext, CommandResult,
@@ -116,6 +117,7 @@ public class CommandEngineTest {
 
     // ── 1. Input Validation Tests ────────────────────────────────────────────
 
+    @Test
     public void testNullInputRejection() {
         CommandEngine engine = new CommandEngine();
         CommandResult result = engine.execute((String) null);
@@ -123,6 +125,7 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("cannot be null"), "Response should explain null constraint");
     }
 
+    @Test
     public void testEmptyAndWhitespaceInputRejection() {
         CommandEngine engine = new CommandEngine();
 
@@ -133,6 +136,7 @@ public class CommandEngineTest {
         assertEquals(CommandStatus.REJECTED, spaces.getStatus(), "Whitespace/tab input should be rejected");
     }
 
+    @Test
     public void testExcessiveLengthInputRejection() {
         CommandEngine engine = new CommandEngine();
         String hugeInput = "a".repeat(CommandEngine.MAX_INPUT_LENGTH + 1);
@@ -141,6 +145,7 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("exceeds maximum"), "Response should explain size limit");
     }
 
+    @Test
     public void testPunctuationOnlyInputRejection() {
         CommandEngine engine = new CommandEngine();
         CommandResult result = engine.execute("??? !!! ... ---");
@@ -150,6 +155,7 @@ public class CommandEngineTest {
 
     // ── 2. Raw-Input Security Validation Tests ───────────────────────────────
 
+    @Test
     public void testRawInputSecurityRejectsShellMetacharactersAndBackslash() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         CommandEngine engine = createTestEngine(launcher, null, null);
@@ -174,6 +180,7 @@ public class CommandEngineTest {
         }
     }
 
+    @Test
     public void testRawInputSecurityRejectsControlCharactersTabsAndNullBytes() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         CommandEngine engine = createTestEngine(launcher, null, null);
@@ -195,6 +202,7 @@ public class CommandEngineTest {
         }
     }
 
+    @Test
     public void testDirectHandlerExecutionRejectsUnsafeRawInput() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         AppLauncherCommandHandler handler = new AppLauncherCommandHandler(launcher);
@@ -209,6 +217,7 @@ public class CommandEngineTest {
 
     // ── 3. App Launcher Direct Execution Tests (No Shell) ────────────────────
 
+    @Test
     public void testAppLauncherVsCodeUsesDirectExecutableWithoutShell() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         String mockCodePath = "C:\\Tools\\VSCode\\Code.exe";
@@ -221,15 +230,16 @@ public class CommandEngineTest {
         assertEquals(1, launcher.launchedExecutables.size(), "Should launch exactly 1 process");
         String exec = launcher.launchedExecutables.get(0);
         assertEquals(mockCodePath, exec, "Should launch the resolved Code.exe executable directly");
-        assertTrue(!exec.equalsIgnoreCase("cmd.exe") && !exec.equalsIgnoreCase("cmd"),
+        assertFalse(exec.equalsIgnoreCase("cmd.exe") || exec.equalsIgnoreCase("cmd"),
                 "VS Code launch must NEVER invoke cmd.exe");
-        assertTrue(!exec.equalsIgnoreCase("powershell.exe") && !exec.equalsIgnoreCase("powershell"),
+        assertFalse(exec.equalsIgnoreCase("powershell.exe") || exec.equalsIgnoreCase("powershell"),
                 "VS Code launch must NEVER invoke powershell.exe");
 
         assertEquals(1, launcher.launchedArgs.size(), "Should pass argument list");
         assertEquals(List.of("."), launcher.launchedArgs.get(0), "Should pass exactly ['.'] argument");
     }
 
+    @Test
     public void testAppLauncherVsCodeReturnsFailedWhenNotResolvable() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         // Inject resolver returning empty (VS Code not found)
@@ -242,6 +252,7 @@ public class CommandEngineTest {
         assertTrue(launcher.launchedExecutables.isEmpty(), "Launcher must NEVER be invoked when resolution fails");
     }
 
+    @Test
     public void testAppLauncherCalculator() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         CommandEngine engine = createTestEngine(launcher, null, null);
@@ -252,6 +263,7 @@ public class CommandEngineTest {
         assertEquals("calc.exe", launcher.launchedExecutables.get(0), "Should launch calc.exe");
     }
 
+    @Test
     public void testAppLauncherNotepad() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         CommandEngine engine = createTestEngine(launcher, null, null);
@@ -262,6 +274,7 @@ public class CommandEngineTest {
         assertEquals("notepad.exe", launcher.launchedExecutables.get(0), "Should launch notepad.exe");
     }
 
+    @Test
     public void testAppLauncherExplorer() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         CommandEngine engine = createTestEngine(launcher, null, null);
@@ -272,6 +285,7 @@ public class CommandEngineTest {
         assertEquals("explorer.exe", launcher.launchedExecutables.get(0), "Should launch explorer.exe");
     }
 
+    @Test
     public void testAppLauncherBrowserHome() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         CommandEngine engine = createTestEngine(launcher, null, null);
@@ -282,6 +296,7 @@ public class CommandEngineTest {
         assertEquals(URI.create("https://google.com"), launcher.openedUris.get(0), "Should browse to Google home");
     }
 
+    @Test
     public void testAppLauncherWebSearch() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         CommandEngine engine = createTestEngine(launcher, null, null);
@@ -295,6 +310,7 @@ public class CommandEngineTest {
 
     // ── 4. Restricted Application Matching Tests ─────────────────────────────
 
+    @Test
     public void testRestrictedMatchingRejectsUnapprovedApplicationIntents() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         CommandEngine engine = createTestEngine(launcher, null, null);
@@ -320,6 +336,7 @@ public class CommandEngineTest {
         }
     }
 
+    @Test
     public void testDirectExecutionRejectsUnapprovedCommand() {
         TestProcessLauncher launcher = new TestProcessLauncher();
         AppLauncherCommandHandler handler = new AppLauncherCommandHandler(launcher);
@@ -334,6 +351,7 @@ public class CommandEngineTest {
 
     // ── 5. Process Launcher Boundary Security Policy Tests ───────────────────
 
+    @Test
     public void testDefaultProcessLauncherRejectsDirectShellInvocation() {
         DefaultProcessLauncher launcher = new DefaultProcessLauncher();
 
@@ -343,6 +361,7 @@ public class CommandEngineTest {
         }
     }
 
+    @Test
     public void testDefaultProcessLauncherValidPublicUris() {
         // Valid public HTTPS/HTTP URIs
         DefaultProcessLauncher.validateUri(URI.create("https://google.com"));
@@ -373,6 +392,7 @@ public class CommandEngineTest {
         DefaultProcessLauncher.validateIpv6Address("0:0:0:0:0:ffff:8.8.8.8");
     }
 
+    @Test
     public void testDefaultProcessLauncherRejectsAmbiguousNumericIpv4Hosts() {
         // Single-integer decimal representation (e.g. 2130706433 = 127.0.0.1)
         assertThrows(SecurityException.class, () -> DefaultProcessLauncher.validateUri(URI.create("http://2130706433/")));
@@ -397,6 +417,7 @@ public class CommandEngineTest {
         assertThrows(SecurityException.class, () -> DefaultProcessLauncher.validateUri(URI.create("http://0x7f.1/")));
     }
 
+    @Test
     public void testDefaultProcessLauncherRejectsDisallowedIpv6AndZoneIdLiterals() {
         // Scoped or zone-ID IPv6 representations
         assertThrows(SecurityException.class, () -> DefaultProcessLauncher.validateUri(URI.create("http://[fe80::1%25eth0]/")));
@@ -454,6 +475,7 @@ public class CommandEngineTest {
         assertThrows(SecurityException.class, () -> DefaultProcessLauncher.validateIpv6Address("::10.0.0.1"));
     }
 
+    @Test
     public void testDefaultProcessLauncherIpv4MappedVariants() {
         // Prohibited dotted-decimal mapped destinations
         assertThrows(SecurityException.class, () -> DefaultProcessLauncher.validateUri(URI.create("https://[::ffff:127.0.0.1]/")));
@@ -486,6 +508,7 @@ public class CommandEngineTest {
         assertThrows(SecurityException.class, () -> DefaultProcessLauncher.validateIpv6Address("192.168.1.1:ffff::1"));
     }
 
+    @Test
     public void testMalformedUriStringsAndIpv6LiteralsRejected() {
         // Parsing boundary at URI.create()
         assertThrows(IllegalArgumentException.class, () -> URI.create("http://[:::1]/"));
@@ -510,6 +533,7 @@ public class CommandEngineTest {
         assertThrows(SecurityException.class, () -> DefaultProcessLauncher.validateIpv6Address(null));
     }
 
+    @Test
     public void testDefaultProcessLauncherGeneralUriPolicy() {
         // Null URI
         assertThrows(IllegalArgumentException.class, () -> DefaultProcessLauncher.validateUri(null));
@@ -551,6 +575,7 @@ public class CommandEngineTest {
 
     // ── 6. Sensitive Command Execution Confirmation Tests ────────────────────
 
+    @Test
     public void testSensitiveCommandExecutionBlockedInStageC1() {
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), null, null);
 
@@ -589,23 +614,26 @@ public class CommandEngineTest {
         assertEquals(CommandStatus.REQUIRES_CONFIRMATION, result.getStatus(),
                 "Sensitive command must yield REQUIRES_CONFIRMATION");
         assertTrue(result.getResponseText().contains("Confirmation required"), "Must explain confirmation requirement");
-        assertTrue(!executed[0], "Sensitive handler execute() must NEVER be invoked without validated authorization");
+        assertFalse(executed[0], "Sensitive handler execute() must NEVER be invoked without validated authorization");
     }
 
     // ── 7. Constructor & Handler Validation Tests ────────────────────────────
 
+    @Test
     public void testConstructorRejectsNullHandlerInList() {
         assertThrows(IllegalArgumentException.class, () -> {
             new CommandEngine(Arrays.asList(new ConversationalCommandHandler(), null), new UnknownCommandHandler());
         });
     }
 
+    @Test
     public void testConstructorRejectsNullFallbackHandler() {
         assertThrows(IllegalArgumentException.class, () -> {
             new CommandEngine(List.of(new ConversationalCommandHandler()), null);
         });
     }
 
+    @Test
     public void testRegisterHandlerRejectsNull() {
         CommandEngine engine = new CommandEngine();
         assertThrows(IllegalArgumentException.class, () -> engine.registerHandler(null));
@@ -614,6 +642,7 @@ public class CommandEngineTest {
 
     // ── 8. Exception Handling Tests (JVM Errors vs Exceptions) ────────────────
 
+    @Test
     public void testStandardExceptionIsCaughtSafely() {
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), null, null);
 
@@ -646,6 +675,7 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("Internal error"), "Response should explain internal error");
     }
 
+    @Test
     public void testJvmErrorsAreNotSwallowed() {
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), null, null);
 
@@ -679,6 +709,7 @@ public class CommandEngineTest {
 
     // ── 9. Conversational, Time, Date & Telemetry Tests ───────────────────────
 
+    @Test
     public void testConversationalGreetings() {
         LocalDateTime morning = LocalDateTime.of(2026, 10, 18, 9, 30, 0);
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), morning, null);
@@ -694,6 +725,7 @@ public class CommandEngineTest {
         assertTrue(resEvening.getResponseText().contains("Good evening"), "Evening greeting expected: " + resEvening.getResponseText());
     }
 
+    @Test
     public void testConversationalIdentityAndHelp() {
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), null, null);
 
@@ -706,6 +738,7 @@ public class CommandEngineTest {
         assertTrue(helpRes.getResponseText().contains("system telemetry"), "Response should outline capabilities");
     }
 
+    @Test
     public void testConversationalPleasantries() {
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), null, null);
 
@@ -718,6 +751,7 @@ public class CommandEngineTest {
         assertTrue(statusRes.getResponseText().contains("nominal"), "Response should report nominal status");
     }
 
+    @Test
     public void testTimeQuery() {
         LocalDateTime fixed = LocalDateTime.of(2026, 10, 18, 19, 45, 0);
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), fixed, null);
@@ -727,6 +761,7 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("7:45 PM"), "Response should format 7:45 PM: " + result.getResponseText());
     }
 
+    @Test
     public void testDateQuery() {
         LocalDateTime fixed = LocalDateTime.of(2026, 10, 18, 19, 45, 0);
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), fixed, null);
@@ -737,6 +772,7 @@ public class CommandEngineTest {
                 "Response should format full date: " + result.getResponseText());
     }
 
+    @Test
     public void testCombinedTimeAndDateQuery() {
         LocalDateTime fixed = LocalDateTime.of(2026, 10, 18, 19, 45, 0);
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), fixed, null);
@@ -747,6 +783,7 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("Sunday, October 18, 2026"), "Should contain date");
     }
 
+    @Test
     public void testCpuTelemetryQuery() {
         FakeTelemetryProvider provider = new FakeTelemetryProvider();
         provider.cpuLoad = 0.355;
@@ -758,6 +795,7 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("36%"), "Response should report 36%: " + result.getResponseText());
     }
 
+    @Test
     public void testRamTelemetryQuery() {
         FakeTelemetryProvider provider = new FakeTelemetryProvider();
         provider.totalMemory = 16_000_000_000L;
@@ -770,6 +808,7 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("75%"), "Response should report 75%: " + result.getResponseText());
     }
 
+    @Test
     public void testOverallTelemetryQuery() {
         FakeTelemetryProvider provider = new FakeTelemetryProvider();
         provider.cpuLoad = 0.20;
@@ -784,6 +823,7 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("RAM at 50%"), "Response should contain RAM: " + result.getResponseText());
     }
 
+    @Test
     public void testUnavailableTelemetryQuery() {
         FakeTelemetryProvider provider = new FakeTelemetryProvider();
         provider.cpuLoad = -1.0; // unavailable
@@ -795,6 +835,7 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("unavailable"), "Should report unavailable: " + result.getResponseText());
     }
 
+    @Test
     public void testAssistantStatusQuery() {
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), null, null);
         CommandResult result = engine.execute("assistant status");
@@ -802,6 +843,7 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("subsystem is online"), "Response should indicate online status");
     }
 
+    @Test
     public void testUnknownCommandFallback() {
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), null, null);
 
@@ -810,12 +852,14 @@ public class CommandEngineTest {
         assertTrue(result.getResponseText().contains("didn't recognize"), "Response should politely indicate fallback");
     }
 
+    @Test
     public void testInputNormalization() {
         CommandContext ctx = CommandContext.of("   HELLO,   F.R.I.D.A.Y.!?   ");
         assertEquals("hello f r i d a y", ctx.getNormalizedInput(), "Punctuation stripped and spaces collapsed");
         assertTrue(ctx.startsWith("hello"), "Normalized should start with hello");
     }
 
+    @Test
     public void testHandlerPriorityOverride() {
         CommandEngine engine = createTestEngine(new TestProcessLauncher(), null, null);
 
@@ -845,43 +889,5 @@ public class CommandEngineTest {
         CommandResult result = engine.execute("hello");
         assertEquals(CommandStatus.SUCCESS, result.getStatus());
         assertEquals("Custom greeting override!", result.getResponseText(), "Prepend handler should take precedence");
-    }
-
-    // ── Assertions ───────────────────────────────────────────────────────────
-
-    private static void assertTrue(boolean condition, String message) {
-        if (!condition) throw new AssertionError(message);
-    }
-
-    private static void assertEquals(Object expected, Object actual) {
-        assertEquals(expected, actual, "Values should be equal");
-    }
-
-    private static void assertEquals(Object expected, Object actual, String message) {
-        if (!Objects.equals(expected, actual)) {
-            throw new AssertionError(message + " (expected: " + expected + ", actual: " + actual + ")");
-        }
-    }
-
-    private static void assertEquals(int expected, int actual, String message) {
-        if (expected != actual) {
-            throw new AssertionError(message + " (expected: " + expected + ", actual: " + actual + ")");
-        }
-    }
-
-    @FunctionalInterface
-    private interface ThrowingRunnable {
-        void run() throws Throwable;
-    }
-
-    private static void assertThrows(Class<? extends Throwable> expectedType, ThrowingRunnable action) {
-        try {
-            action.run();
-            throw new AssertionError("Expected " + expectedType.getSimpleName() + " was not thrown");
-        } catch (Throwable t) {
-            if (!expectedType.isInstance(t)) {
-                throw new AssertionError("Expected " + expectedType.getSimpleName() + " but caught " + t.getClass().getSimpleName(), t);
-            }
-        }
     }
 }

@@ -2,6 +2,12 @@ package com.friday.system;
 
 import java.io.File;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+import org.junit.jupiter.api.Test;
+
 /**
  * Focused automated verification for SystemMetricsService, MetricReading, and SystemTelemetrySnapshot.
  * Validates genuine telemetry calculations, explicit availability reporting, NaN/infinity resilience,
@@ -40,6 +46,7 @@ public class SystemMetricsServiceTest {
 
     // ── 1. MetricReading Clamping & Formatting ────────────────────────────────
 
+    @Test
     public void testMetricReadingClampingAndFormatting() {
         MetricReading normal = MetricReading.of(45.6, "Test metric");
         assertTrue(normal.isAvailable(), "Reading should be available");
@@ -64,6 +71,7 @@ public class SystemMetricsServiceTest {
 
     // ── 2. MetricReading NaN and Infinities Handling ──────────────────────────
 
+    @Test
     public void testMetricReadingNanAndInfinitiesBecomeUnavailable() {
         MetricReading nanReading = MetricReading.of(Double.NaN, "NaN test");
         assertFalse(nanReading.isAvailable(), "NaN must become unavailable");
@@ -83,6 +91,7 @@ public class SystemMetricsServiceTest {
 
     // ── 3. CPU Genuine Calculation & Normalization ────────────────────────────
 
+    @Test
     public void testCpuGenuineCalculationAndNormalization() {
         FakeTelemetryProvider fake = new FakeTelemetryProvider();
         SystemMetricsService service = new SystemMetricsService(fake);
@@ -102,6 +111,7 @@ public class SystemMetricsServiceTest {
 
     // ── 4. CPU Negative Value (Warming Up) Never Generates Random Numbers ─────
 
+    @Test
     public void testCpuNegativeValueNeverGeneratesRandomNumbers() {
         FakeTelemetryProvider fake = new FakeTelemetryProvider();
         SystemMetricsService service = new SystemMetricsService(fake);
@@ -122,6 +132,7 @@ public class SystemMetricsServiceTest {
 
     // ── 5. CPU NaN and Infinity Inputs ────────────────────────────────────────
 
+    @Test
     public void testCpuNanAndInfinityInputs() {
         FakeTelemetryProvider fake = new FakeTelemetryProvider();
         SystemMetricsService service = new SystemMetricsService(fake);
@@ -135,6 +146,7 @@ public class SystemMetricsServiceTest {
 
     // ── 6. Host RAM Genuine Calculation ───────────────────────────────────────
 
+    @Test
     public void testHostRamGenuineCalculation() {
         FakeTelemetryProvider fake = new FakeTelemetryProvider();
         SystemMetricsService service = new SystemMetricsService(fake);
@@ -151,6 +163,7 @@ public class SystemMetricsServiceTest {
 
     // ── 7. Host RAM Division by Zero and Bounds Protection ────────────────────
 
+    @Test
     public void testHostRamDivisionByZeroProtection() {
         FakeTelemetryProvider fake = new FakeTelemetryProvider();
         SystemMetricsService service = new SystemMetricsService(fake);
@@ -172,6 +185,7 @@ public class SystemMetricsServiceTest {
 
     // ── 8. Disk Space Calculation with Non-Existent or Null Root ─────────────
 
+    @Test
     public void testDiskCalculationWithNullOrNonExistentDisk() {
         FakeTelemetryProvider fake = new FakeTelemetryProvider();
         SystemMetricsService service = new SystemMetricsService(fake);
@@ -190,6 +204,7 @@ public class SystemMetricsServiceTest {
 
     // ── 9. GPU Reporting Explicitly Unavailable (No Sinusoidal Simulation) ────
 
+    @Test
     public void testGpuReportingExplicitlyUnavailable() {
         FakeTelemetryProvider fake = new FakeTelemetryProvider();
         SystemMetricsService service = new SystemMetricsService(fake);
@@ -209,6 +224,7 @@ public class SystemMetricsServiceTest {
 
     // ── 10. SystemTelemetrySnapshot Coherence & Immutability ──────────────────
 
+    @Test
     public void testSystemTelemetrySnapshotCoherenceAndImmutability() {
         FakeTelemetryProvider fake = new FakeTelemetryProvider();
         SystemMetricsService service = new SystemMetricsService(fake);
@@ -237,20 +253,21 @@ public class SystemMetricsServiceTest {
 
     // ── 11. Static Compatibility API on Real Host System ─────────────────────
 
+    @Test
     public void testStaticCompatibilityApiOnHostSystem() {
         double cpu = SystemMetricsService.getCpuUsagePercentage();
         if (cpu != -1.0 && (cpu < 0.0 || cpu > 100.0 || Double.isNaN(cpu) || Double.isInfinite(cpu))) {
-            throw new AssertionError("Host CPU percentage out of bounds [0, 100] or -1.0: " + cpu);
+            fail("Host CPU percentage out of bounds [0, 100] or -1.0: " + cpu);
         }
 
         double ram = SystemMetricsService.getRamUsagePercentage();
         if (ram != -1.0 && (ram < 0.0 || ram > 100.0 || Double.isNaN(ram) || Double.isInfinite(ram))) {
-            throw new AssertionError("Host RAM percentage out of bounds [0, 100] or -1.0: " + ram);
+            fail("Host RAM percentage out of bounds [0, 100] or -1.0: " + ram);
         }
 
         double disk = SystemMetricsService.getDiskUsagePercentage();
         if (disk != -1.0 && (disk < 0.0 || disk > 100.0 || Double.isNaN(disk) || Double.isInfinite(disk))) {
-            throw new AssertionError("Host Disk percentage out of bounds [0, 100] or -1.0: " + disk);
+            fail("Host Disk percentage out of bounds [0, 100] or -1.0: " + disk);
         }
 
         double gpu = SystemMetricsService.getGpuUsagePercentage();
@@ -259,6 +276,7 @@ public class SystemMetricsServiceTest {
 
     // ── 12. Repeated Static Readings Consistency ─────────────────────────────
 
+    @Test
     public void testRepeatedStaticReadingsConsistency() {
         for (int i = 0; i < 5; i++) {
             double cpu = SystemMetricsService.getCpuUsagePercentage();
@@ -270,43 +288,6 @@ public class SystemMetricsServiceTest {
             assertTrue(ram == -1.0 || (ram >= 0.0 && ram <= 100.0));
             assertTrue(disk == -1.0 || (disk >= 0.0 && disk <= 100.0));
             assertEquals(-1.0, gpu, 0.001);
-        }
-    }
-
-    // ── Assertion Helpers ─────────────────────────────────────────────────────
-
-    private static void assertTrue(boolean condition) {
-        assertTrue(condition, "Assertion failed: expected true but was false");
-    }
-
-    private static void assertTrue(boolean condition, String message) {
-        if (!condition) throw new AssertionError(message);
-    }
-
-    private static void assertFalse(boolean condition) {
-        assertFalse(condition, "Assertion failed: expected false but was true");
-    }
-
-    private static void assertFalse(boolean condition, String message) {
-        if (condition) throw new AssertionError(message);
-    }
-
-    private static void assertEquals(Object expected, Object actual) {
-        if (expected == null && actual == null) return;
-        if (expected == null || !expected.equals(actual)) {
-            throw new AssertionError("Expected: " + expected + " but was: " + actual);
-        }
-    }
-
-    private static void assertEquals(double expected, double actual, double delta) {
-        if (Math.abs(expected - actual) > delta) {
-            throw new AssertionError("Expected: " + expected + " within " + delta + " but was: " + actual);
-        }
-    }
-
-    private static void assertEquals(double expected, double actual, double delta, String message) {
-        if (Math.abs(expected - actual) > delta) {
-            throw new AssertionError(message + " - Expected: " + expected + " within " + delta + " but was: " + actual);
         }
     }
 }
