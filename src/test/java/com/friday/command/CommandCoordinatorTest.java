@@ -4,6 +4,8 @@ import com.friday.assistant.AssistantState;
 import com.friday.assistant.AssistantStateController;
 import com.friday.audio.MicrophoneAudioService;
 import com.friday.audio.SpeechAudioService;
+import com.friday.command.handlers.UnknownCommandHandler;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -11,9 +13,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 
@@ -405,12 +411,22 @@ public class CommandCoordinatorTest {
 
         CommandCoordinator coordinator = new CommandCoordinator(controller, engine, directExec, Runnable::run);
 
-        CommandResult result = coordinator.submit("format drive").get();
-        assertEquals(CommandStatus.REQUIRES_CONFIRMATION, result.getStatus());
+        AtomicReference<CommandResult> listenerResult = new AtomicReference<>();
+        coordinator.addResultListener(listenerResult::set);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("format drive");
+        assertFalse(future.isDone(), "Sensitive command future must remain pending until confirmed/cancelled");
+        assertTrue(coordinator.hasPendingConfirmation(), "Coordinator must report a pending confirmation");
+        assertEquals(CommandStatus.REQUIRES_CONFIRMATION, listenerResult.get().getStatus(),
+                "Listener must receive REQUIRES_CONFIRMATION status");
 
         // Non-fatal prompt: returns to IDLE
         assertEquals(AssistantState.IDLE, controller.getState());
         assertNull(controller.getLastErrorMessage());
+
+        // Clean up pending confirmation
+        coordinator.cancel();
+        assertTrue(future.isDone(), "Cancelled future must be completed");
     }
 
     // ── 5. Stale Result Suppression and Superseding Tests ────────────────────
@@ -846,6 +862,1228 @@ public class CommandCoordinatorTest {
         assertTrue(result.getResponseText() != null &&
                         result.getResponseText().contains("FX dispatcher failed"),
                 "Response must describe the dispatcher failure: " + result.getResponseText());
+    }
+
+    // ── Phase C3: Confirmation Workflow Tests ─────────────────────────────────
+
+    /**
+     * Returns a CommandEngine whose only registered handler is a SensitiveTestHandler —
+     * canHandle matches any input containing "sensitive", isSensitive() returns true,
+     * and execute() returns SUCCESS.
+     */
+    private CommandEngine createSensitiveCommandEngine() {
+        return new CommandEngine(List.of(new SensitiveTestHandler()), new UnknownCommandHandler());
+    }
+
+    /**
+     * Happy path: submit a sensitive command → future is pending (REQUIRES_CONFIRMATION),
+     * confirm() → future resolves to SUCCESS and the handler executes exactly once.
+     */
+    @Test
+    public void testConfirmExecutesSensitiveCommand() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        List<CommandResult> listenerResults = new ArrayList<>();
+        coordinator.addResultListener(listenerResults::add);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+
+        // The future must be parked waiting for user approval
+        assertFalse(future.isDone(), "Sensitive future must remain pending until confirm() or cancel()");
+        assertTrue(coordinator.hasPendingConfirmation(), "Coordinator must report a pending confirmation");
+
+        // Listener should have received REQUIRES_CONFIRMATION from the initial dispatch
+        assertEquals(1, listenerResults.size(), "Listener must be notified of REQUIRES_CONFIRMATION");
+        assertEquals(CommandStatus.REQUIRES_CONFIRMATION, listenerResults.get(0).getStatus(),
+                "Initial notification must carry REQUIRES_CONFIRMATION status");
+
+        // Confirm — this should execute the handler and complete the future
+        CompletableFuture<CommandResult> confirmFuture = coordinator.confirm();
+        assertTrue(confirmFuture.isDone(), "Future must be complete after synchronous confirm()");
+        assertFalse(coordinator.hasPendingConfirmation(), "No pending confirmation after confirm()");
+
+        CommandResult result = confirmFuture.get();
+        assertEquals(CommandStatus.SUCCESS, result.getStatus(), "Confirmed execution must return SUCCESS");
+        assertEquals(1, handler.executeCount, "Handler must execute exactly once");
+
+        // whenComplete hook fires and notifies listeners with the final SUCCESS result
+        assertEquals(2, listenerResults.size(), "Listener must receive both REQUIRES_CONFIRMATION and SUCCESS");
+        assertEquals(CommandStatus.SUCCESS, listenerResults.get(1).getStatus(),
+                "Second listener notification must carry SUCCESS");
+    }
+
+    /**
+     * Cancel path: submit a sensitive command → cancel() → future resolves to REJECTED.
+     */
+    @Test
+    public void testCancelReturnsCancelledResult() throws Exception {
+        CommandEngine engine = createSensitiveCommandEngine();
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        List<CommandResult> listenerResults = new ArrayList<>();
+        coordinator.addResultListener(listenerResults::add);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertFalse(future.isDone(), "Future must be pending before cancel()");
+
+        CompletableFuture<CommandResult> cancelFuture = coordinator.cancel();
+        // cancel() completes the future immediately (before dispatcher fires)
+        assertTrue(future.isDone(), "Future must be done immediately after cancel()");
+        assertFalse(coordinator.hasPendingConfirmation(), "No pending confirmation after cancel()");
+
+        CommandResult result = future.get();
+        assertEquals(CommandStatus.REJECTED, result.getStatus(), "Cancelled future must have REJECTED status");
+        assertTrue(result.getResponseText().contains("cancelled"),
+                "Cancel message must mention 'cancelled': " + result.getResponseText());
+
+        // The same future reference is returned
+        assertEquals(future.get(), cancelFuture.get(), "cancel() must return the original pending future");
+    }
+
+    /**
+     * Expiry path: future must complete automatically after TTL elapses, without any user action.
+     */
+    @Test
+    public void testExpiryCompletesWithoutUserInteraction() throws Exception {
+        CommandEngine engine = createSensitiveCommandEngine();
+        DirectExecutor directExec = new DirectExecutor();
+
+        // Very short TTL so the test does not take 30 seconds
+        CommandCoordinator coordinator = new CommandCoordinator(
+                null, engine, directExec, Runnable::run, Duration.ofMillis(80));
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertFalse(future.isDone(), "Future must be pending before TTL elapses");
+
+        // Wait for the TTL + margin
+        CommandResult result = future.get(2, TimeUnit.SECONDS);
+
+        assertEquals(CommandStatus.REJECTED, result.getStatus(), "Expired future must have REJECTED status");
+        assertTrue(result.getResponseText().contains("expired"),
+                "Expiry message must mention 'expired': " + result.getResponseText());
+        assertFalse(coordinator.hasPendingConfirmation(),
+                "Pending reference must be cleared after expiry");
+    }
+
+    /**
+     * Confirm-after-expiry: once the TTL fires, the token is gone and confirm() must be rejected.
+     */
+    @Test
+    public void testConfirmAfterExpiryIsRejected() throws Exception {
+        CommandEngine engine = createSensitiveCommandEngine();
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(
+                null, engine, directExec, Runnable::run, Duration.ofMillis(80));
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+
+        // Wait until expiry fires
+        future.get(2, TimeUnit.SECONDS);
+        assertFalse(coordinator.hasPendingConfirmation(), "Token must be gone after expiry");
+
+        // Now try to confirm — there is nothing to confirm
+        CompletableFuture<CommandResult> lateFuture = coordinator.confirm();
+        assertTrue(lateFuture.isDone(), "Late confirm() must return a completed future");
+        CommandResult lateResult = lateFuture.get();
+        assertEquals(CommandStatus.REJECTED, lateResult.getStatus(),
+                "Late confirm() must be REJECTED");
+        assertTrue(lateResult.getResponseText().contains("No pending"),
+                "Late confirm message must mention 'No pending': " + lateResult.getResponseText());
+    }
+
+    /**
+     * Duplicate confirm: calling confirm() twice on the same pending token — only the first
+     * succeeds; the second returns REJECTED immediately.
+     */
+    @Test
+    public void testDuplicateConfirmIsRejected() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertFalse(future.isDone(), "Future must be pending");
+
+        // First confirm — succeeds
+        CompletableFuture<CommandResult> first = coordinator.confirm();
+        assertEquals(CommandStatus.SUCCESS, first.get().getStatus(), "First confirm must succeed");
+
+        // Second confirm — no token left
+        CompletableFuture<CommandResult> second = coordinator.confirm();
+        assertTrue(second.isDone(), "Second confirm() must return an already-completed future");
+        assertEquals(CommandStatus.REJECTED, second.get().getStatus(),
+                "Duplicate confirm must be REJECTED");
+        assertTrue(second.get().getResponseText().contains("No pending"),
+                "Duplicate confirm message: " + second.get().getResponseText());
+
+        // Handler was invoked only once
+        assertEquals(1, handler.executeCount, "Handler must execute exactly once despite duplicate confirm");
+    }
+
+    /**
+     * Concurrent confirm: two threads race to confirm() the same pending token.
+     * Exactly one succeeds (the handler executes once); the other receives REJECTED.
+     */
+    @Test
+    public void testConcurrentConfirmOnlyOneExecutes() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+
+        // Real thread pool — allows genuinely concurrent confirm() calls
+        ExecutorService threadPool = Executors.newCachedThreadPool();
+        try {
+            // Inline dispatcher keeps the test self-contained
+            CommandCoordinator coordinator = new CommandCoordinator(
+                    null, engine, threadPool, Runnable::run, Duration.ofSeconds(10));
+
+            // Set up pending confirmation
+            CompletableFuture<CommandResult> pendingFuture = coordinator.submit("sensitive command");
+            assertFalse(pendingFuture.isDone(), "Sensitive command must require confirmation");
+
+            // Both threads will race to call confirm()
+            CountDownLatch startGate = new CountDownLatch(1);
+            CountDownLatch doneLatch = new CountDownLatch(2);
+            List<CompletableFuture<CommandResult>> confirmFutures =
+                    Collections.synchronizedList(new ArrayList<>());
+
+            for (int i = 0; i < 2; i++) {
+                Thread t = new Thread(() -> {
+                    try {
+                        startGate.await();
+                        confirmFutures.add(coordinator.confirm());
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        doneLatch.countDown();
+                    }
+                });
+                t.setDaemon(true);
+                t.start();
+            }
+
+            startGate.countDown();
+            assertTrue(doneLatch.await(5, TimeUnit.SECONDS), "Confirm threads must finish within 5s");
+
+            // Wait for the pending future to resolve
+            CommandResult finalResult = pendingFuture.get(5, TimeUnit.SECONDS);
+            assertEquals(CommandStatus.SUCCESS, finalResult.getStatus(),
+                    "Pending future must resolve to SUCCESS");
+
+            // Handler must have executed exactly once regardless of concurrency
+            assertEquals(1, handler.executeCount, "Handler must execute exactly once");
+
+            // Collect the two confirm() results
+            assertEquals(2, confirmFutures.size());
+            int successCount = 0;
+            int rejectedCount = 0;
+            for (CompletableFuture<CommandResult> cf : confirmFutures) {
+                CommandResult r = cf.get(5, TimeUnit.SECONDS);
+                if (r.getStatus() == CommandStatus.SUCCESS) successCount++;
+                else if (r.getStatus() == CommandStatus.REJECTED) rejectedCount++;
+            }
+            assertEquals(1, successCount, "Exactly one confirm must succeed");
+            assertEquals(1, rejectedCount, "Exactly one confirm must be rejected");
+        } finally {
+            threadPool.shutdownNow();
+        }
+    }
+
+    /**
+     * Reject new sensitive command while another is pending — no silent supersede.
+     */
+    @Test
+    public void testNewSensitiveCommandWhilePendingIsRejected() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        // First sensitive command — creates a pending token
+        CompletableFuture<CommandResult> first = coordinator.submit("sensitive command");
+        assertFalse(first.isDone(), "First sensitive future must be pending");
+        assertTrue(coordinator.hasPendingConfirmation(), "First token must be installed");
+
+        // Second sensitive command — must be rejected immediately without touching the first token
+        CompletableFuture<CommandResult> second = coordinator.submit("sensitive command");
+        assertTrue(second.isDone(), "Second sensitive submit must return a completed future immediately");
+        assertEquals(CommandStatus.REJECTED, second.get().getStatus(),
+                "Second sensitive command must be REJECTED while one is already pending");
+        assertTrue(second.get().getResponseText().contains("already pending"),
+                "Rejection message must mention 'already pending': " + second.get().getResponseText());
+
+        // First token must still be intact
+        assertTrue(coordinator.hasPendingConfirmation(),
+                "Original pending token must NOT have been replaced or cleared");
+        assertFalse(first.isDone(), "Original future must still be pending (not superseded)");
+
+        // Confirm the original — it should still execute successfully
+        coordinator.confirm();
+        assertEquals(CommandStatus.SUCCESS, first.get().getStatus(),
+                "Original sensitive command must still execute successfully after second was rejected");
+        assertEquals(1, handler.executeCount, "Handler must execute exactly once");
+    }
+
+    /**
+     * Shutdown drains a pending confirmation: the future is completed with REJECTED immediately.
+     */
+    @Test
+    public void testShutdownDrainsPendingConfirmation() throws Exception {
+        CommandEngine engine = createSensitiveCommandEngine();
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertFalse(future.isDone(), "Future must be pending before shutdown");
+        assertTrue(coordinator.hasPendingConfirmation(), "Token must be installed");
+
+        // Shutdown must drain the pending confirmation
+        coordinator.shutdown();
+
+        assertTrue(future.isDone(), "Pending future must complete immediately on shutdown");
+        assertFalse(coordinator.hasPendingConfirmation(), "Pending reference must be cleared");
+
+        CommandResult result = future.get();
+        assertEquals(CommandStatus.REJECTED, result.getStatus(),
+                "Shutdown-drained future must be REJECTED");
+        assertTrue(result.getResponseText().contains("shut down"),
+                "Shutdown message must mention 'shut down': " + result.getResponseText());
+    }
+
+    /**
+     * Executor rejection during confirmed execution: even if the executor rejects the confirmed
+     * submission, the future must be completed (not hung).
+     */
+    @Test
+    public void testExecutorRejectionDuringConfirm() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+
+        // Initial submit goes through the sensitive pre-scan (no executor call needed).
+        // Only confirm() calls executor.submit() — that's where we want rejection.
+        AlwaysRejectingExecutor rejectingExec = new AlwaysRejectingExecutor();
+        CommandCoordinator coordinator = new CommandCoordinator(
+                null, engine, rejectingExec, Runnable::run);
+
+        // Submit sensitive — does NOT call executor (pre-scan intercepts)
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertFalse(future.isDone(), "Sensitive future must be pending, waiting for confirmation");
+        assertEquals(0, handler.executeCount, "Handler must not have executed yet");
+
+        // Confirm — executor.submit() will throw RejectedExecutionException
+        coordinator.confirm();
+
+        // Future must be completed (not hung) despite the rejection
+        assertTrue(future.isDone(), "Future must complete even when executor rejects the confirmed submission");
+        CommandResult result = future.get();
+        assertEquals(CommandStatus.REJECTED, result.getStatus(),
+                "Executor-rejected confirm must produce REJECTED status");
+        assertTrue(result.getResponseText().contains("Executor rejected"),
+                "Rejection message must name the executor: " + result.getResponseText());
+        assertEquals(0, handler.executeCount, "Handler must not have been invoked after executor rejection");
+    }
+
+    /**
+     * confirm() with no pending confirmation returns REJECTED immediately.
+     */
+    @Test
+    public void testConfirmWithNoPendingReturnsRejected() throws Exception {
+        CommandEngine engine = createTestCommandEngine();
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+        assertFalse(coordinator.hasPendingConfirmation(), "No pending confirmation initially");
+
+        CompletableFuture<CommandResult> result = coordinator.confirm();
+        assertTrue(result.isDone(), "confirm() with no pending must return a completed future");
+        assertEquals(CommandStatus.REJECTED, result.get().getStatus(),
+                "confirm() with no pending must be REJECTED");
+        assertTrue(result.get().getResponseText().contains("No pending"),
+                "Message must mention 'No pending': " + result.get().getResponseText());
+    }
+
+    /**
+     * cancel() with no pending confirmation returns REJECTED immediately.
+     */
+    @Test
+    public void testCancelWithNoPendingReturnsRejected() throws Exception {
+        CommandEngine engine = createTestCommandEngine();
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        CompletableFuture<CommandResult> result = coordinator.cancel();
+        assertTrue(result.isDone(), "cancel() with no pending must return a completed future");
+        assertEquals(CommandStatus.REJECTED, result.get().getStatus(),
+                "cancel() with no pending must be REJECTED");
+        assertTrue(result.get().getResponseText().contains("No pending"),
+                "Message must mention 'No pending': " + result.get().getResponseText());
+    }
+
+    /**
+     * Confirmation UI integration: Simulates the UI workflow implemented in MainWindow:
+     * - Coordinator notifies listener of REQUIRES_CONFIRMATION -> UI shows confirmation controls
+     * - User triggers Confirm -> coordinator.confirm() -> handler executes, UI hides confirmation controls,
+     *   listener receives SUCCESS
+     * - Also tests UI Cancel workflow: UI shows confirmation controls -> user triggers Cancel ->
+     *   coordinator.cancel() -> UI hides controls, future completed with REJECTED
+     */
+    @Test
+    public void testConfirmationUIIntegrationWorkflow() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        // Simulated UI state tracking (identical to MainWindow's confirmBar visibility logic)
+        AtomicBoolean uiConfirmBarVisible = new AtomicBoolean(false);
+        AtomicReference<CommandResult> latestUiResult = new AtomicReference<>();
+
+        coordinator.addResultListener(result -> {
+            latestUiResult.set(result);
+            if (result != null && result.getStatus() == CommandStatus.REQUIRES_CONFIRMATION) {
+                uiConfirmBarVisible.set(true);
+            } else {
+                uiConfirmBarVisible.set(false);
+            }
+        });
+
+        // 1. Submit sensitive command -> UI shows confirm bar
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertTrue(uiConfirmBarVisible.get(), "UI confirm bar must be visible upon REQUIRES_CONFIRMATION");
+        assertEquals(CommandStatus.REQUIRES_CONFIRMATION, latestUiResult.get().getStatus());
+        assertTrue(coordinator.hasPendingConfirmation());
+
+        // 2. Simulated user clicks 'Confirm' button
+        coordinator.confirm();
+        assertFalse(uiConfirmBarVisible.get(), "UI confirm bar must be hidden after confirmation execution");
+        assertEquals(CommandStatus.SUCCESS, latestUiResult.get().getStatus());
+        assertEquals(CommandStatus.SUCCESS, future.get().getStatus());
+        assertEquals(1, handler.executeCount);
+
+        // 3. Second workflow: Submit sensitive command, user clicks 'Cancel' button
+        CompletableFuture<CommandResult> cancelCmdFuture = coordinator.submit("sensitive command");
+        assertTrue(uiConfirmBarVisible.get(), "UI confirm bar must be visible upon second REQUIRES_CONFIRMATION");
+
+        coordinator.cancel();
+        assertFalse(uiConfirmBarVisible.get(), "UI confirm bar must be hidden after cancellation");
+        assertEquals(CommandStatus.REJECTED, latestUiResult.get().getStatus());
+        assertEquals(CommandStatus.REJECTED, cancelCmdFuture.get().getStatus());
+        assertEquals(1, handler.executeCount, "Handler must not execute on cancellation");
+    }
+
+    // ── Phase C3 Hardening: Expiry vs Confirmation Race Tests ────────────────
+
+    /**
+     * Requirement: Expiry wins before confirmation claims authorization -> handler executes zero times.
+     */
+    @Test
+    public void testExpiryWinsBeforeConfirmationHandlerExecutesZeroTimes() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertTrue(coordinator.hasPendingConfirmation(), "Coordinator must report pending confirmation");
+
+        // Deterministically trigger expiry before confirm()
+        coordinator.triggerExpiryForTest();
+
+        // The future must be completed with expired rejection
+        assertTrue(future.isDone(), "Future must be completed after expiry");
+        CommandResult result = future.get();
+        assertEquals(CommandStatus.REJECTED, result.getStatus(), "Expired confirmation must be REJECTED");
+        assertTrue(result.getResponseText().contains("expired"),
+                "Rejection message must mention expired: " + result.getResponseText());
+
+        // Now attempt to confirm after expiry won
+        CompletableFuture<CommandResult> confirmFuture = coordinator.confirm();
+        assertTrue(confirmFuture.isDone(), "confirm() after expiry must return a completed future");
+        assertEquals(CommandStatus.REJECTED, confirmFuture.get().getStatus(),
+                "confirm() after expiry must be REJECTED");
+
+        // CRITICAL INVARIANT: handler must NEVER execute when expiry wins
+        assertEquals(0, handler.executeCount, "Handler must execute ZERO times when expiry wins");
+    }
+
+    /**
+     * Requirement: Confirmation wins before expiry -> handler executes exactly once.
+     */
+    @Test
+    public void testConfirmationWinsBeforeExpiryHandlerExecutesExactlyOnce() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertTrue(coordinator.hasPendingConfirmation());
+
+        // Confirmation wins
+        CompletableFuture<CommandResult> confirmFuture = coordinator.confirm();
+        assertTrue(confirmFuture.isDone());
+        assertEquals(CommandStatus.SUCCESS, confirmFuture.get().getStatus());
+
+        // Now attempt to trigger expiry after confirmation already won
+        coordinator.triggerExpiryForTest();
+
+        // The future must still be SUCCESS, not overwritten by expiry
+        assertEquals(CommandStatus.SUCCESS, future.get().getStatus());
+        assertEquals(1, handler.executeCount,
+                "Handler must execute exactly once when confirmation wins");
+    }
+
+    /**
+     * Requirement: Cancellation wins -> handler executes zero times.
+     */
+    @Test
+    public void testCancellationWinsHandlerExecutesZeroTimes() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertTrue(coordinator.hasPendingConfirmation());
+
+        // Cancellation wins
+        CompletableFuture<CommandResult> cancelFuture = coordinator.cancel();
+        assertTrue(cancelFuture.isDone());
+        assertEquals(CommandStatus.REJECTED, cancelFuture.get().getStatus());
+        assertTrue(cancelFuture.get().getResponseText().contains("cancelled"),
+                "Cancel message must mention cancelled: " + cancelFuture.get().getResponseText());
+
+        // Now attempt to confirm after cancellation won
+        CompletableFuture<CommandResult> confirmFuture = coordinator.confirm();
+        assertTrue(confirmFuture.isDone());
+        assertEquals(CommandStatus.REJECTED, confirmFuture.get().getStatus());
+
+        // Now attempt to trigger expiry after cancellation won
+        coordinator.triggerExpiryForTest();
+
+        // Future must remain REJECTED from cancellation
+        assertEquals(CommandStatus.REJECTED, future.get().getStatus());
+        assertTrue(future.get().getResponseText().contains("cancelled"));
+
+        // CRITICAL INVARIANT: handler must NEVER execute when cancellation wins
+        assertEquals(0, handler.executeCount, "Handler must execute ZERO times when cancellation wins");
+    }
+
+    /**
+     * Requirement: Concurrent confirm/expiry/cancel -> only one terminal lifecycle outcome wins.
+     */
+    @Test
+    public void testConcurrentConfirmExpiryCancelOnlyOneWins() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        ExecutorService threadPool = Executors.newCachedThreadPool();
+
+        try {
+            CommandCoordinator coordinator = new CommandCoordinator(
+                    null, engine, threadPool, Runnable::run, Duration.ofSeconds(10));
+
+            CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+            assertTrue(coordinator.hasPendingConfirmation());
+
+            CountDownLatch startGate = new CountDownLatch(1);
+            CountDownLatch doneLatch = new CountDownLatch(3);
+
+            AtomicReference<CompletableFuture<CommandResult>> confirmFutureRef = new AtomicReference<>();
+            AtomicReference<CompletableFuture<CommandResult>> cancelFutureRef = new AtomicReference<>();
+
+            // Thread 1: confirm
+            threadPool.submit(() -> {
+                try {
+                    startGate.await();
+                    confirmFutureRef.set(coordinator.confirm());
+                } catch (Exception ignored) {
+                } finally {
+                    doneLatch.countDown();
+                }
+            });
+
+            // Thread 2: cancel
+            threadPool.submit(() -> {
+                try {
+                    startGate.await();
+                    cancelFutureRef.set(coordinator.cancel());
+                } catch (Exception ignored) {
+                } finally {
+                    doneLatch.countDown();
+                }
+            });
+
+            // Thread 3: expire
+            threadPool.submit(() -> {
+                try {
+                    startGate.await();
+                    coordinator.triggerExpiryForTest();
+                } catch (Exception ignored) {
+                } finally {
+                    doneLatch.countDown();
+                }
+            });
+
+            startGate.countDown();
+            assertTrue(doneLatch.await(5, TimeUnit.SECONDS), "All 3 race threads must complete within 5s");
+
+            // Terminal outcome of the future must be completed
+            CommandResult result = future.get(5, TimeUnit.SECONDS);
+
+            // Invariants:
+            // If confirm won: status == SUCCESS, handler.executeCount == 1
+            // If cancel won: status == REJECTED ("cancelled"), handler.executeCount == 0
+            // If expiry won: status == REJECTED ("expired"), handler.executeCount == 0
+            if (result.getStatus() == CommandStatus.SUCCESS) {
+                assertEquals(1, handler.executeCount, "If confirm won, handler must execute exactly once");
+            } else {
+                assertEquals(CommandStatus.REJECTED, result.getStatus());
+                assertEquals(0, handler.executeCount,
+                        "If cancel or expiry won, handler must execute zero times");
+            }
+
+            // Exactly one transition must have won
+            CommandCoordinator.ConfirmationState state = coordinator.getActiveOrLastConfirmationState();
+            assertTrue(state == CommandCoordinator.ConfirmationState.COMPLETED
+                    || state == CommandCoordinator.ConfirmationState.CANCELLED
+                    || state == CommandCoordinator.ConfirmationState.EXPIRED,
+                    "Terminal state must be one of COMPLETED, CANCELLED, or EXPIRED, was: " + state);
+        } finally {
+            threadPool.shutdownNow();
+        }
+    }
+
+    /**
+     * Requirement: Shutdown before confirmed execution starts -> handler executes zero times.
+     */
+    @Test
+    public void testShutdownBeforeConfirmedExecutionStartsHandlerExecutesZeroTimes() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+
+        // Pausable executor double: queues tasks without running them until released
+        PausableExecutor pausableExec = new PausableExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, pausableExec, Runnable::run);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertTrue(coordinator.hasPendingConfirmation());
+
+        // Confirm claims authorization and queues confirmedWork on pausableExec (not running yet!)
+        coordinator.confirm();
+
+        // Now coordinator is shut down BEFORE confirmed execution starts
+        coordinator.shutdown();
+
+        // Release the pausable executor so the queued confirmedWork runnable actually attempts to run
+        pausableExec.releaseAll();
+
+        // Future must be completed with rejection due to shutdown
+        assertTrue(future.isDone(), "Future must be complete after shutdown");
+        CommandResult result = future.get();
+        assertEquals(CommandStatus.REJECTED, result.getStatus(),
+                "Shutdown before execution starts must yield REJECTED");
+        assertTrue(result.getResponseText().contains("shut down") || result.getResponseText().contains("shutdown"),
+                "Rejection message must mention shutdown: " + result.getResponseText());
+
+        // CRITICAL INVARIANT: handler must have executed ZERO times!
+        assertEquals(0, handler.executeCount,
+                "Handler must NEVER execute if coordinator is shut down before execution starts");
+    }
+
+    /**
+     * Requirement: New sensitive submission while an earlier confirmation is CONFIRMED but queued
+     * must be rejected immediately without overwriting the earlier token.
+     */
+    @Test
+    public void testNewSensitiveSubmissionWhileConfirmedQueuedIsRejected() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        PausableExecutor pausableExec = new PausableExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, pausableExec, Runnable::run);
+
+        // 1. Submit first sensitive command -> PENDING
+        CompletableFuture<CommandResult> first = coordinator.submit("sensitive command 1");
+        assertTrue(coordinator.hasPendingConfirmation());
+
+        // 2. Confirm first command -> state becomes CONFIRMED, queued in pausableExec (not executing yet)
+        coordinator.confirm();
+        assertEquals(CommandCoordinator.ConfirmationState.CONFIRMED, coordinator.getActiveOrLastConfirmationState());
+
+        // 3. Submit second sensitive command while first is CONFIRMED and queued
+        CompletableFuture<CommandResult> second = coordinator.submit("sensitive command 2");
+        assertTrue(second.isDone(), "Second submission must complete immediately with rejection");
+        assertEquals(CommandStatus.REJECTED, second.get().getStatus(),
+                "New sensitive command must be REJECTED while earlier is CONFIRMED");
+        assertTrue(second.get().getResponseText().contains("already pending"),
+                "Rejection message must mention pending: " + second.get().getResponseText());
+
+        // 4. Release queue and verify first executes normally
+        pausableExec.releaseAll();
+        assertTrue(first.isDone());
+        assertEquals(CommandStatus.SUCCESS, first.get().getStatus());
+        assertEquals(1, handler.executeCount, "First handler must execute exactly once");
+    }
+
+    /**
+     * Requirement: New sensitive submission while an earlier command is EXECUTING must be rejected.
+     */
+    @Test
+    public void testNewSensitiveSubmissionWhileEarlierExecutingIsRejected() throws Exception {
+        CountDownLatch executingStartedLatch = new CountDownLatch(1);
+        CountDownLatch allowExecutionToFinishLatch = new CountDownLatch(1);
+
+        CommandHandler blockingHandler = new CommandHandler() {
+            @Override
+            public boolean canHandle(CommandContext context) {
+                return context.getNormalizedInput().contains("blocking sensitive");
+            }
+            @Override
+            public CommandResult execute(CommandContext context) {
+                executingStartedLatch.countDown();
+                try {
+                    allowExecutionToFinishLatch.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return CommandResult.success("Blocking sensitive finished");
+            }
+            @Override
+            public boolean isSensitive() {
+                return true;
+            }
+            @Override
+            public String getCommandName() {
+                return "Blocking Sensitive";
+            }
+            @Override
+            public String getDescription() {
+                return "Blocks during execution for concurrency test";
+            }
+        };
+
+        CommandEngine engine = new CommandEngine(List.of(blockingHandler), new UnknownCommandHandler());
+        ExecutorService threadPool = Executors.newCachedThreadPool();
+
+        try {
+            CommandCoordinator coordinator = new CommandCoordinator(null, engine, threadPool, Runnable::run);
+
+            // 1. Submit and confirm first command
+            CompletableFuture<CommandResult> first = coordinator.submit("blocking sensitive");
+            coordinator.confirm();
+
+            // Wait until it enters EXECUTING in the background thread
+            assertTrue(executingStartedLatch.await(5, TimeUnit.SECONDS), "Handler must begin executing");
+            assertEquals(CommandCoordinator.ConfirmationState.EXECUTING, coordinator.getActiveOrLastConfirmationState());
+
+            // 2. Submit second sensitive command while first is EXECUTING
+            CompletableFuture<CommandResult> second = coordinator.submit("blocking sensitive");
+            assertTrue(second.isDone(), "Second sensitive submission must be rejected immediately while first is EXECUTING");
+            assertEquals(CommandStatus.REJECTED, second.get().getStatus());
+            assertTrue(second.get().getResponseText().contains("already pending"),
+                    "Rejection message: " + second.get().getResponseText());
+
+            // 3. Allow first to finish
+            allowExecutionToFinishLatch.countDown();
+            CommandResult firstResult = first.get(5, TimeUnit.SECONDS);
+            assertEquals(CommandStatus.SUCCESS, firstResult.getStatus());
+            assertEquals(CommandCoordinator.ConfirmationState.COMPLETED, coordinator.getActiveOrLastConfirmationState());
+        } finally {
+            threadPool.shutdownNow();
+        }
+    }
+
+    /**
+     * Requirement: Scheduler rejection during confirmation installation cleans up and fails safely.
+     * No token is leaked, no future hangs.
+     */
+    @Test
+    public void testSchedulerRejectionDuringInstallationCleansUpAndFailsSafely() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        RejectingScheduler rejectingScheduler = new RejectingScheduler();
+
+        CommandCoordinator coordinator = new CommandCoordinator(
+                null, engine, directExec, Runnable::run, Duration.ofSeconds(30), rejectingScheduler);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+
+        // The future must be completed (not hanging!)
+        assertTrue(future.isDone(), "Future must not hang when scheduler rejects task");
+        CommandResult result = future.get();
+        assertEquals(CommandStatus.REJECTED, result.getStatus());
+        assertTrue(result.getResponseText().contains("scheduler rejected"),
+                "Rejection message must mention scheduler rejection: " + result.getResponseText());
+
+        // Token must not be left active (no token lost, coordinator is clean)
+        assertFalse(coordinator.hasPendingConfirmation(), "Token must be cleaned up on scheduler rejection");
+        assertEquals(CommandCoordinator.ConfirmationState.SHUTDOWN, coordinator.getActiveOrLastConfirmationState(),
+                "Terminal state must be SHUTDOWN");
+
+        // Handler must not execute
+        assertEquals(0, handler.executeCount);
+    }
+
+    /**
+     * Requirement: Scheduler rejection racing with shutdown preserves shutdown state.
+     */
+    @Test
+    public void testSchedulerRejectionRacingWithShutdownPreservesShutdownState() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        scheduler.shutdown(); // Already shut down -> schedule will throw RejectedExecutionException
+
+        CommandCoordinator coordinator = new CommandCoordinator(
+                null, engine, directExec, Runnable::run, Duration.ofSeconds(30), scheduler);
+
+        // Shut down coordinator first
+        coordinator.shutdown();
+
+        // Submit sensitive command
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+
+        assertTrue(future.isDone(), "Future must complete immediately");
+        CommandResult result = future.get();
+        assertEquals(CommandStatus.REJECTED, result.getStatus());
+
+        // Verify terminal state remains SHUTDOWN and no token leaked
+        assertFalse(coordinator.hasPendingConfirmation());
+        assertEquals(0, handler.executeCount);
+    }
+
+    /**
+     * Requirement: Shutdown racing with executor rejection does not overwrite SHUTDOWN state.
+     */
+    @Test
+    public void testShutdownRacingWithExecutorRejectionDoesNotOverwriteShutdownState() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+
+        // Executor that shuts down coordinator inside submit() before throwing RejectedExecutionException
+        AtomicReference<CommandCoordinator> coordRef = new AtomicReference<>();
+        ExecutorService raceExec = new ExecutorService() {
+            @Override
+            public void execute(Runnable command) {
+                coordRef.get().shutdown();
+                throw new RejectedExecutionException("Executor saturated during race");
+            }
+            @Override
+            public java.util.concurrent.Future<?> submit(Runnable task) {
+                execute(task);
+                return CompletableFuture.completedFuture(null);
+            }
+            @Override public void shutdown() {}
+            @Override public List<Runnable> shutdownNow() { return Collections.emptyList(); }
+            @Override public boolean isShutdown() { return false; }
+            @Override public boolean isTerminated() { return false; }
+            @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+            @Override public <T> java.util.concurrent.Future<T> submit(java.util.concurrent.Callable<T> task) { throw new UnsupportedOperationException(); }
+            @Override public <T> java.util.concurrent.Future<T> submit(Runnable task, T result) { throw new UnsupportedOperationException(); }
+            @Override public <T> List<java.util.concurrent.Future<T>> invokeAll(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks) { throw new UnsupportedOperationException(); }
+            @Override public <T> List<java.util.concurrent.Future<T>> invokeAll(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks, long timeout, TimeUnit unit) { throw new UnsupportedOperationException(); }
+            @Override public <T> T invokeAny(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks) { throw new UnsupportedOperationException(); }
+            @Override public <T> T invokeAny(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks, long timeout, TimeUnit unit) { throw new UnsupportedOperationException(); }
+        };
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, raceExec, Runnable::run);
+        coordRef.set(coordinator);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+        assertTrue(coordinator.hasPendingConfirmation());
+
+        coordinator.confirm();
+
+        assertTrue(future.isDone(), "Future must be complete");
+        assertEquals(CommandStatus.REJECTED, future.get().getStatus());
+
+        // Critical verification: terminal state MUST be SHUTDOWN, NOT overwritten by COMPLETED from rejection!
+        assertEquals(CommandCoordinator.ConfirmationState.SHUTDOWN, coordinator.getActiveOrLastConfirmationState(),
+                "Terminal state SHUTDOWN must NOT be overwritten by executor rejection handler");
+        assertEquals(0, handler.executeCount, "Handler must execute 0 times");
+    }
+
+    /**
+     * Requirement: Coordinator shutdown() racing with validation failure preserves SHUTDOWN
+     * without overwriting it with COMPLETED.
+     */
+    @Test
+    public void testShutdownRacingWithValidationFailurePreservesShutdownState() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        // Install a token with raw input that fails RawInputValidator (contains forbidden metacharacter '|')
+        CommandContext invalidContext = new CommandContext("format | wipe", CommandSource.TEXT_INPUT, null);
+        CommandCoordinator.ConfirmationToken token = coordinator.installTokenForTest(invalidContext, handler);
+
+        // Pre-transition token to CONFIRMED and then trigger shutdown (simulating shutdown winning race)
+        token.state.set(CommandCoordinator.ConfirmationState.CONFIRMED);
+        coordinator.shutdown();
+
+        // Now confirm() executes its validation check path
+        coordinator.confirm();
+
+        // Terminal state MUST be SHUTDOWN, NOT overwritten by COMPLETED
+        assertEquals(CommandCoordinator.ConfirmationState.SHUTDOWN, coordinator.getActiveOrLastConfirmationState(),
+                "SHUTDOWN state must not be overwritten by validation failure");
+        assertTrue(token.future.isDone());
+        assertEquals(CommandStatus.REJECTED, token.future.get().getStatus());
+        assertTrue(token.future.get().getResponseText().contains("shut down")
+                || token.future.get().getResponseText().contains("shutdown"),
+                "Future must retain shutdown rejection: " + token.future.get().getResponseText());
+        assertEquals(0, handler.executeCount, "Handler must never execute");
+    }
+
+    /**
+     * Verifies that when raw input validation fails during confirm(), state transitions
+     * to COMPLETED and the future completes with a rejection describing the validation error.
+     */
+    @Test
+    public void testValidationFailureInConfirmTransitionsToCompleted() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        CommandCoordinator coordinator = new CommandCoordinator(null, engine, directExec, Runnable::run);
+
+        CommandContext invalidContext = new CommandContext("format | wipe", CommandSource.TEXT_INPUT, null);
+        CommandCoordinator.ConfirmationToken token = coordinator.installTokenForTest(invalidContext, handler);
+
+        // confirm() transitions PENDING -> CONFIRMED -> fails validation -> COMPLETED
+        CompletableFuture<CommandResult> resultFuture = coordinator.confirm();
+
+        assertTrue(resultFuture.isDone());
+        assertEquals(CommandStatus.REJECTED, resultFuture.get().getStatus());
+        assertTrue(resultFuture.get().getResponseText().contains("metacharacter"),
+                "Rejection message: " + resultFuture.get().getResponseText());
+        assertEquals(CommandCoordinator.ConfirmationState.COMPLETED, coordinator.getActiveOrLastConfirmationState());
+        assertFalse(coordinator.hasPendingConfirmation());
+        assertEquals(0, handler.executeCount);
+    }
+
+    /**
+     * Requirement: Exercises shutdown() winning the state CAS race right before
+     * scheduler.schedule() throws RejectedExecutionException.
+     * Verifies that:
+     * - token.future completes cleanly without hanging,
+     * - activeConfirmation is null,
+     * - terminal state is SHUTDOWN.
+     */
+    @Test
+    public void testShutdownWinningCasRaceBeforeSchedulerRejectionCompletesFutureSafely() throws Exception {
+        SensitiveTestHandler handler = new SensitiveTestHandler();
+        CommandEngine engine = new CommandEngine(List.of(handler), new UnknownCommandHandler());
+        DirectExecutor directExec = new DirectExecutor();
+
+        AtomicReference<CommandCoordinator> coordRef = new AtomicReference<>();
+
+        // Custom scheduler where schedule() invokes coordinator.shutdown() right before throwing RejectedExecutionException
+        ScheduledExecutorService raceScheduler = new ScheduledExecutorService() {
+            @Override
+            public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+                // Concurrently trigger shutdown right before throwing rejection
+                coordRef.get().shutdown();
+                throw new RejectedExecutionException("Scheduler rejected after shutdown won CAS race");
+            }
+            @Override public <V> ScheduledFuture<V> schedule(java.util.concurrent.Callable<V> callable, long delay, TimeUnit unit) { throw new UnsupportedOperationException(); }
+            @Override public ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long initialDelay, long period, TimeUnit unit) { throw new UnsupportedOperationException(); }
+            @Override public ScheduledFuture<?> scheduleWithFixedDelay(Runnable command, long initialDelay, long delay, TimeUnit unit) { throw new UnsupportedOperationException(); }
+            @Override public void shutdown() {}
+            @Override public List<Runnable> shutdownNow() { return Collections.emptyList(); }
+            @Override public boolean isShutdown() { return false; }
+            @Override public boolean isTerminated() { return false; }
+            @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+            @Override public <T> java.util.concurrent.Future<T> submit(java.util.concurrent.Callable<T> task) { throw new UnsupportedOperationException(); }
+            @Override public <T> java.util.concurrent.Future<T> submit(Runnable task, T result) { throw new UnsupportedOperationException(); }
+            @Override public java.util.concurrent.Future<?> submit(Runnable task) { throw new UnsupportedOperationException(); }
+            @Override public <T> List<java.util.concurrent.Future<T>> invokeAll(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks) { throw new UnsupportedOperationException(); }
+            @Override public <T> List<java.util.concurrent.Future<T>> invokeAll(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks, long timeout, TimeUnit unit) { throw new UnsupportedOperationException(); }
+            @Override public <T> T invokeAny(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks) { throw new UnsupportedOperationException(); }
+            @Override public <T> T invokeAny(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks, long timeout, TimeUnit unit) { throw new UnsupportedOperationException(); }
+            @Override public void execute(Runnable command) { throw new RejectedExecutionException(); }
+        };
+
+        CommandCoordinator coordinator = new CommandCoordinator(
+                null, engine, directExec, Runnable::run, Duration.ofSeconds(30), raceScheduler);
+        coordRef.set(coordinator);
+
+        CompletableFuture<CommandResult> future = coordinator.submit("sensitive command");
+
+        // 1. token.future completes cleanly without hanging
+        assertTrue(future.isDone(), "Future must complete cleanly without hanging");
+        CommandResult result = future.get();
+        assertEquals(CommandStatus.REJECTED, result.getStatus());
+        assertTrue(result.getResponseText().contains("shut down")
+                || result.getResponseText().contains("shutdown")
+                || result.getResponseText().contains("scheduler rejected"),
+                "Result must explain the shutdown/rejection: " + result.getResponseText());
+
+        // 2. activeConfirmation is null
+        assertFalse(coordinator.hasPendingConfirmation(), "activeConfirmation must be null (no pending confirmation)");
+
+        // 3. terminal state is SHUTDOWN
+        assertEquals(CommandCoordinator.ConfirmationState.SHUTDOWN, coordinator.getActiveOrLastConfirmationState(),
+                "Terminal state must be SHUTDOWN");
+
+        // 4. handler was never executed
+        assertEquals(0, handler.executeCount, "Handler must execute 0 times");
+    }
+
+    // ── C3 Test Doubles ───────────────────────────────────────────────────────
+
+    /**
+     * A test-only sensitive command handler: canHandle matches any input containing "sensitive",
+     * isSensitive() always returns true, execute() returns SUCCESS and counts invocations.
+     */
+    private static final class SensitiveTestHandler implements CommandHandler {
+        volatile int executeCount = 0;
+
+        @Override
+        public boolean canHandle(CommandContext context) {
+            return context.getNormalizedInput().contains("sensitive");
+        }
+
+        @Override
+        public CommandResult execute(CommandContext context) {
+            executeCount++;
+            return CommandResult.success("Sensitive command executed successfully.");
+        }
+
+        @Override
+        public boolean isSensitive() {
+            return true;
+        }
+
+        @Override
+        public String getCommandName() {
+            return "Sensitive Test Command";
+        }
+
+        @Override
+        public String getDescription() {
+            return "A test-only sensitive command handler for C3 confirmation tests.";
+        }
+    }
+
+    /**
+     * An ExecutorService that rejects every submission with {@link RejectedExecutionException}.
+     * Used to verify that confirm() safely completes the future even when the executor is saturated.
+     */
+    private static final class AlwaysRejectingExecutor implements ExecutorService {
+
+        @Override
+        public java.util.concurrent.Future<?> submit(Runnable task) {
+            throw new RejectedExecutionException("AlwaysRejectingExecutor rejects all tasks");
+        }
+
+        @Override
+        public <T> java.util.concurrent.Future<T> submit(java.util.concurrent.Callable<T> task) {
+            throw new RejectedExecutionException("AlwaysRejectingExecutor rejects all tasks");
+        }
+
+        @Override
+        public <T> java.util.concurrent.Future<T> submit(Runnable task, T result) {
+            throw new RejectedExecutionException("AlwaysRejectingExecutor rejects all tasks");
+        }
+
+        @Override
+        public void execute(Runnable command) {
+            throw new RejectedExecutionException("AlwaysRejectingExecutor rejects all tasks");
+        }
+
+        @Override
+        public void shutdown() {}
+
+        @Override
+        public List<Runnable> shutdownNow() { return Collections.emptyList(); }
+
+        @Override
+        public boolean isShutdown() { return false; }
+
+        @Override
+        public boolean isTerminated() { return false; }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+
+        @Override
+        public <T> List<java.util.concurrent.Future<T>> invokeAll(
+                java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public <T> List<java.util.concurrent.Future<T>> invokeAll(
+                java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks,
+                long timeout, TimeUnit unit) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public <T> T invokeAny(
+                java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public <T> T invokeAny(
+                java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks,
+                long timeout, TimeUnit unit) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    /**
+     * A ScheduledExecutorService that rejects all scheduled tasks with {@link RejectedExecutionException}.
+     */
+    private static final class RejectingScheduler implements ScheduledExecutorService {
+        @Override
+        public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+            throw new RejectedExecutionException("RejectingScheduler rejects all tasks");
+        }
+        @Override
+        public <V> ScheduledFuture<V> schedule(java.util.concurrent.Callable<V> callable, long delay, TimeUnit unit) {
+            throw new RejectedExecutionException("RejectingScheduler rejects all tasks");
+        }
+        @Override
+        public ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long initialDelay, long period, TimeUnit unit) {
+            throw new RejectedExecutionException("RejectingScheduler rejects all tasks");
+        }
+        @Override
+        public ScheduledFuture<?> scheduleWithFixedDelay(Runnable command, long initialDelay, long delay, TimeUnit unit) {
+            throw new RejectedExecutionException("RejectingScheduler rejects all tasks");
+        }
+        @Override public void shutdown() {}
+        @Override public List<Runnable> shutdownNow() { return Collections.emptyList(); }
+        @Override public boolean isShutdown() { return false; }
+        @Override public boolean isTerminated() { return false; }
+        @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+        @Override public <T> java.util.concurrent.Future<T> submit(java.util.concurrent.Callable<T> task) { throw new UnsupportedOperationException(); }
+        @Override public <T> java.util.concurrent.Future<T> submit(Runnable task, T result) { throw new UnsupportedOperationException(); }
+        @Override public java.util.concurrent.Future<?> submit(Runnable task) { throw new UnsupportedOperationException(); }
+        @Override public <T> List<java.util.concurrent.Future<T>> invokeAll(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks) { throw new UnsupportedOperationException(); }
+        @Override public <T> List<java.util.concurrent.Future<T>> invokeAll(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks, long timeout, TimeUnit unit) { throw new UnsupportedOperationException(); }
+        @Override public <T> T invokeAny(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks) { throw new UnsupportedOperationException(); }
+        @Override public <T> T invokeAny(java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks, long timeout, TimeUnit unit) { throw new UnsupportedOperationException(); }
+        @Override public void execute(Runnable command) { throw new RejectedExecutionException("RejectingScheduler rejects all tasks"); }
+    }
+
+    /**
+     * An ExecutorService test double that holds tasks in a queue until released.
+     * Used to test shutdown and race conditions before confirmed execution starts.
+     */
+    private static final class PausableExecutor implements ExecutorService {
+        private final List<Runnable> queued = new ArrayList<>();
+        private volatile boolean released = false;
+
+        @Override
+        public void execute(Runnable command) {
+            synchronized (queued) {
+                if (!released) {
+                    queued.add(command);
+                    return;
+                }
+            }
+            command.run();
+        }
+
+        @Override
+        public java.util.concurrent.Future<?> submit(Runnable task) {
+            execute(task);
+            return CompletableFuture.completedFuture(null);
+        }
+
+        void releaseAll() {
+            List<Runnable> toRun;
+            synchronized (queued) {
+                released = true;
+                toRun = new ArrayList<>(queued);
+                queued.clear();
+            }
+            for (Runnable r : toRun) {
+                r.run();
+            }
+        }
+
+        @Override
+        public void shutdown() {}
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            synchronized (queued) {
+                List<Runnable> drained = new ArrayList<>(queued);
+                queued.clear();
+                return drained;
+            }
+        }
+
+        @Override
+        public boolean isShutdown() { return false; }
+
+        @Override
+        public boolean isTerminated() { return false; }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+
+        @Override
+        public <T> java.util.concurrent.Future<T> submit(java.util.concurrent.Callable<T> task) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public <T> java.util.concurrent.Future<T> submit(Runnable task, T result) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public <T> List<java.util.concurrent.Future<T>> invokeAll(
+                java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public <T> List<java.util.concurrent.Future<T>> invokeAll(
+                java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks,
+                long timeout, TimeUnit unit) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public <T> T invokeAny(
+                java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public <T> T invokeAny(
+                java.util.Collection<? extends java.util.concurrent.Callable<T>> tasks,
+                long timeout, TimeUnit unit) {
+            throw new UnsupportedOperationException();
+        }
     }
 
     // ── DrainingExecutor test double for Gap-2 test ───────────────────────────

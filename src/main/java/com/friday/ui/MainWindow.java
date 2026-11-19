@@ -1,9 +1,9 @@
 package com.friday.ui;
 
-import com.friday.assistant.AssistantState;
 import com.friday.assistant.AssistantStateController;
 import com.friday.command.CommandCoordinator;
 import com.friday.command.CommandEngine;
+import com.friday.command.CommandStatus;
 import com.friday.ui.actions.GreetingAndActionsPanel;
 import com.friday.ui.dock.BottomDock;
 import com.friday.ui.header.HeaderArea;
@@ -16,6 +16,7 @@ import com.friday.ui.panels.TasksPanel;
 import com.friday.ui.panels.WaveformMicPanel;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.scene.control.Button;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -42,12 +43,52 @@ public final class MainWindow extends BorderPane {
     private final HologramAssistantView hologramView;
     private final SystemStatusPanel systemStatusPanel;
 
+    /**
+     * Confirmation bar — shown when a sensitive command is awaiting approval.
+     * Hidden when no confirmation is pending. Runs all actions on the FX thread.
+     */
+    private HBox confirmBar;
+    private Button confirmButton;
+    private Button cancelButton;
+
     public MainWindow(Stage stage) {
         getStyleClass().add("window-root");
 
         // ── Create the shared controller first ──────────────────────────────
         stateController = new AssistantStateController();
         commandCoordinator = new CommandCoordinator(stateController, new CommandEngine());
+
+        // ── Wire confirmation bar buttons ────────────────────────────────────
+        // Buttons are created here so createCenterHudLayout() can embed them.
+        // Actions run on the FX thread (Button.onAction fires on FX thread by contract).
+        confirmButton = new Button("✓ Confirm");
+        confirmButton.getStyleClass().add("confirm-btn");
+        cancelButton = new Button("✗ Cancel");
+        cancelButton.getStyleClass().add("cancel-btn");
+
+        confirmButton.setOnAction(e -> {
+            commandCoordinator.confirm();
+            setConfirmBarVisible(false);
+        });
+        cancelButton.setOnAction(e -> {
+            commandCoordinator.cancel();
+            setConfirmBarVisible(false);
+        });
+
+        confirmBar = new HBox(12, confirmButton, cancelButton);
+        confirmBar.setAlignment(Pos.CENTER);
+        confirmBar.getStyleClass().add("confirm-bar");
+        setConfirmBarVisible(false); // hidden until a REQUIRES_CONFIRMATION result arrives
+
+        // Result listener — called on the FX thread by CommandCoordinator.
+        // Shows the bar when a sensitive command requires approval; hides it on any other outcome.
+        commandCoordinator.addResultListener(result -> {
+            if (result != null && result.getStatus() == CommandStatus.REQUIRES_CONFIRMATION) {
+                setConfirmBarVisible(true);
+            } else {
+                setConfirmBarVisible(false);
+            }
+        });
 
         // ── 1. Top Section: Title Bar + HUD Header ───────────────────────────
         VBox topContainer = new VBox();
@@ -91,7 +132,36 @@ public final class MainWindow extends BorderPane {
         return commandCoordinator;
     }
 
+    // Package-private accessors for confirmation UI inspection and tests
+    HBox getConfirmBar() {
+        return confirmBar;
+    }
+
+    Button getConfirmButton() {
+        return confirmButton;
+    }
+
+    Button getCancelButton() {
+        return cancelButton;
+    }
+
+    boolean isConfirmBarVisible() {
+        return confirmBar != null && confirmBar.isVisible();
+    }
+
     // ── Private layout builders ───────────────────────────────────────────────
+
+    /**
+     * Shows or hides the confirmation bar in the center HUD.
+     * When hidden, the bar is removed from layout flow ({@code setManaged(false)}) so it
+     * does not push other controls. Must be called on the JavaFX Application Thread.
+     */
+    private void setConfirmBarVisible(boolean visible) {
+        if (confirmBar != null) {
+            confirmBar.setVisible(visible);
+            confirmBar.setManaged(visible);
+        }
+    }
 
     private StackPane createCenterHudLayout(HologramAssistantView hv) {
         StackPane stack = new StackPane();
@@ -126,11 +196,13 @@ public final class MainWindow extends BorderPane {
         BorderPane.setMargin(rightSide, new Insets(4, 4, 4, 12));
         hudPanelsLayout.setRight(rightSide);
 
-        // Bottom Centre: State Control Bar (sits inside the center area)
+        // Bottom Centre: Confirm/Cancel bar (hidden until needed) + State Control Bar
         StateControlBar stateBar = new StateControlBar(stateController);
-        BorderPane.setAlignment(stateBar, Pos.BOTTOM_CENTER);
-        BorderPane.setMargin(stateBar, new Insets(0, 0, 6, 0));
-        hudPanelsLayout.setBottom(stateBar);
+        VBox bottomControls = new VBox(4, confirmBar, stateBar);
+        bottomControls.setAlignment(Pos.BOTTOM_CENTER);
+        BorderPane.setAlignment(bottomControls, Pos.BOTTOM_CENTER);
+        BorderPane.setMargin(bottomControls, new Insets(0, 0, 6, 0));
+        hudPanelsLayout.setBottom(bottomControls);
 
         stack.getChildren().addAll(hv, hudPanelsLayout);
         return stack;
