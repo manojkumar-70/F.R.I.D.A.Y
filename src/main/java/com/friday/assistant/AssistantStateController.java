@@ -4,6 +4,7 @@ import com.friday.audio.MicrophoneAudioService;
 import com.friday.audio.MicrophoneService;
 import com.friday.audio.NoOpSpeechAudioService;
 import com.friday.audio.SpeechAudioService;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
 import javafx.application.Platform;
 import javafx.beans.property.ReadOnlyObjectProperty;
@@ -23,6 +24,7 @@ public final class AssistantStateController {
     private final ReadOnlyObjectWrapper<AssistantState> stateWrapper;
     private final MicrophoneAudioService microphoneService;
     private final SpeechAudioService speechAudioService;
+    private final OpenJarvisClient openJarvisClient = new OpenJarvisClient();
 
     private volatile AssistantState currentState = AssistantState.IDLE;
     private final AtomicLong stateSequence = new AtomicLong(0);
@@ -281,6 +283,28 @@ public final class AssistantStateController {
 
     public boolean isShutdown() {
         return isShutdown;
+    }
+
+    // ---- OpenJarvis Integration ----
+
+    /**
+     * Sends a prompt to the local OpenJarvis (`friday serve`) API and drives
+     * assistant state transitions: THINKING -> SPEAKING (or ERROR on failure).
+     */
+    public CompletableFuture<String> askOpenJarvisAsync(String prompt) {
+        if (isShutdown) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Controller is shut down"));
+        }
+        setState(AssistantState.THINKING);
+        return openJarvisClient.chatAsync(prompt)
+                .whenComplete((response, err) -> {
+                    if (err != null) {
+                        lastErrorMessage = "OpenJarvis error: " + err.getMessage();
+                        setState(AssistantState.ERROR);
+                    } else {
+                        setState(AssistantState.SPEAKING);
+                    }
+                });
     }
 
     // ---- Lifecycle ----
