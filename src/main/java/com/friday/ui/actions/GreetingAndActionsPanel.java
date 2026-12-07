@@ -103,9 +103,9 @@ public final class GreetingAndActionsPanel extends VBox {
         buttonList.getChildren().addAll(
                 createActionButton("◬  Open VS Code",       this::launchVsCode),
                 createActionButton("🔍  Search the web",    () -> openWebBrowser("https://google.com")),
-                createActionButton("📄  Summarize this",    () -> showActionFeedback("Summarize",   "Ready to summarize active buffer.")),
-                createActionButton("💡  Explain code",      () -> showActionFeedback("Explain Code","AI Code Explanation module ready.")),
-                createActionButton("📝  Create a plan",     () -> showActionFeedback("Create Plan", "Planning assistant module ready.")),
+                createActionButton("📄  Summarize this",    () -> runOpenJarvisAction("Summarize",    "Summarize the current workspace context concisely.")),
+                createActionButton("💡  Explain code",      () -> runOpenJarvisAction("Explain Code", "Explain the architecture of the F.R.I.D.A.Y. project.")),
+                createActionButton("📝  Create a plan",     () -> runOpenJarvisAction("Create Plan",  "Create a short action plan for today's tasks.")),
                 createActionButton("📸  Take a screenshot", this::captureScreenshot)
         );
 
@@ -179,6 +179,22 @@ public final class GreetingAndActionsPanel extends VBox {
         } catch (Exception ex) {
             showActionFeedback("Screenshot", "Error taking screenshot: " + ex.getMessage());
         }
+    }
+
+    private void runOpenJarvisAction(String title, String prompt) {
+        if (controller == null) {
+            showActionFeedback(title, "OpenJarvis controller not wired.");
+            return;
+        }
+        controller.askOpenJarvisAsync(prompt).whenComplete((response, err) ->
+                javafx.application.Platform.runLater(() -> {
+                    if (err != null) {
+                        showActionFeedback(title + " (Offline)", "Start `friday serve` to enable AI responses.\n\n" + err.getMessage());
+                    } else {
+                        showActionFeedback(title, response);
+                    }
+                })
+        );
     }
 
     private void showActionFeedback(String title, String message) {
