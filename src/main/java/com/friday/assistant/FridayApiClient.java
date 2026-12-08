@@ -8,12 +8,12 @@ import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Lightweight HTTP client for the OpenJarvis (`friday serve`) OpenAI-compatible
+ * Lightweight HTTP client for the F.R.I.D.A.Y. (`friday serve`) OpenAI-compatible
  * REST API at http://localhost:8000/v1/chat/completions.
  *
  * Uses JDK's built-in java.net.http.HttpClient with zero external dependencies.
  */
-public final class OpenJarvisClient {
+public final class FridayApiClient {
 
     private static final String DEFAULT_BASE_URL = "http://localhost:8000";
 
@@ -21,11 +21,11 @@ public final class OpenJarvisClient {
     private final String baseUrl;
     private final String model;
 
-    public OpenJarvisClient() {
+    public FridayApiClient() {
         this(DEFAULT_BASE_URL, "qwen3.5:2b");
     }
 
-    public OpenJarvisClient(String baseUrl, String model) {
+    public FridayApiClient(String baseUrl, String model) {
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         this.model = model;
         this.httpClient = HttpClient.newBuilder()
@@ -34,7 +34,7 @@ public final class OpenJarvisClient {
     }
 
     /**
-     * Checks whether the OpenJarvis API server is reachable.
+     * Checks whether the F.R.I.D.A.Y. API server is reachable.
      */
     public CompletableFuture<Boolean> isServerAvailable() {
         HttpRequest req = HttpRequest.newBuilder()
@@ -48,7 +48,7 @@ public final class OpenJarvisClient {
     }
 
     /**
-     * Sends a single-turn user prompt to OpenJarvis `/v1/chat/completions` asynchronously.
+     * Sends a single-turn user prompt to `/v1/chat/completions` asynchronously.
      */
     public CompletableFuture<String> chatAsync(String prompt) {
         String escaped = escapeJson(prompt);
@@ -72,7 +72,7 @@ public final class OpenJarvisClient {
                     if (res.statusCode() >= 200 && res.statusCode() < 300) {
                         return extractContent(res.body());
                     }
-                    throw new RuntimeException("OpenJarvis API error HTTP " + res.statusCode() + ": " + res.body());
+                    throw new RuntimeException("F.R.I.D.A.Y. API error HTTP " + res.statusCode() + ": " + res.body());
                 });
     }
 

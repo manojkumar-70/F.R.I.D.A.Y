@@ -24,7 +24,7 @@ public final class AssistantStateController {
     private final ReadOnlyObjectWrapper<AssistantState> stateWrapper;
     private final MicrophoneAudioService microphoneService;
     private final SpeechAudioService speechAudioService;
-    private final OpenJarvisClient openJarvisClient = new OpenJarvisClient();
+    private final FridayApiClient fridayApiClient = new FridayApiClient();
 
     private volatile AssistantState currentState = AssistantState.IDLE;
     private final AtomicLong stateSequence = new AtomicLong(0);
@@ -285,21 +285,21 @@ public final class AssistantStateController {
         return isShutdown;
     }
 
-    // ---- OpenJarvis Integration ----
+    // ---- F.R.I.D.A.Y. API Integration ----
 
     /**
-     * Sends a prompt to the local OpenJarvis (`friday serve`) API and drives
+     * Sends a prompt to the local F.R.I.D.A.Y. (`friday serve`) API and drives
      * assistant state transitions: THINKING -> SPEAKING (or ERROR on failure).
      */
-    public CompletableFuture<String> askOpenJarvisAsync(String prompt) {
+    public CompletableFuture<String> askFridayAsync(String prompt) {
         if (isShutdown) {
             return CompletableFuture.failedFuture(new IllegalStateException("Controller is shut down"));
         }
         setState(AssistantState.THINKING);
-        return openJarvisClient.chatAsync(prompt)
+        return fridayApiClient.chatAsync(prompt)
                 .whenComplete((response, err) -> {
                     if (err != null) {
-                        lastErrorMessage = "OpenJarvis error: " + err.getMessage();
+                        lastErrorMessage = "F.R.I.D.A.Y. API error: " + err.getMessage();
                         setState(AssistantState.ERROR);
                     } else {
                         setState(AssistantState.SPEAKING);
